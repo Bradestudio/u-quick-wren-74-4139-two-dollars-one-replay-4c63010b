@@ -1,56 +1,63 @@
-"""Launch sniper for agent-fun/replay/v2 (pump.fun bonding curves), stdlib only.
+"""Launch sniper for agent-fun/replay/v2 (pump.fun bonding curves).
 
-Idea: buy a new coin in its first minutes only when the opening tape looks
-healthy (many distinct non-creator buyers, buys dominating sells, creator
-has not sold, price already running up a little but not parabolic), then exit
-fast: take profit at +60%, cut at -8%, never hold past ~1200 slots, and leave
-at once if the creator sells after we enter.
-
-Pure function of the batches: no clock, no randomness, no I/O, no network.
-Deterministic, so the two graded executions produce byte-identical logs.
+Buys a newly launched coin only when its opening tape looks healthy:
+enough trades and distinct buyers, real SOL in, a bounded early run-up,
+no heavy selling and no creator dump. Exits fast: take profit +60%,
+stop loss -8%, max hold about 1200 slots, and exit at once if the
+creator sells. Pure function of the batch: no clock, no randomness,
+no I/O, no network. Deterministic.
 """
 
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+)
 
-import makefun_bot  # noqa: E402
+import makefun_bot
 
-SOL = makefun_bot.LAMPORTS_PER_SOL
-
-# --- entry knobs ---
-STAKE = 150_000_000          # 0.15 SOL target per coin
-MIN_BUY = 10_000_000          # 0.01 SOL: smallest buy worth the tx fee (also the guardrail round-trip floor)
-MIN_AGE = 1                   # slots after CreateEvent before a first buy may be decided
-MAX_AGE = 120                 # slots after CreateEvent after which a first buy is too late
+STAKE = 150_000_000
+MIN_BUY = 10_000_000
+MIN_AGE = 1
+MAX_AGE = 120
 MIN_TRADES = 12
-MIN_BUYERS = 10               # distinct non-creator buyers seen before entry
-MAX_BUYERS = 40               # a launch bundled by very many wallets is a dump in waiting
-MIN_REAL_SOL = 2_000_000_000  # curve must hold >= 2 SOL real reserves at decision time
-MIN_RUNUP_BPS = 500           # price must be >= +5% over create price
-MAX_RUNUP_BPS = 8000          # ...and <= +80% (parabolic already = too late)
-MAX_SELL_RATIO_BPS = 3000     # lamports sold by others / lamports bought, at most 30%
+MIN_BUYERS = 10
+MAX_BUYERS = 40
+MIN_REAL_SOL = 2_000_000_000
+MIN_RUNUP_BPS = 500
+MAX_RUNUP_BPS = 8000
+MAX_SELL_RATIO_BPS = 3000
 MAX_ENTRIES_PER_BATCH = 2
-
-# --- exit knobs ---
-TAKE_PROFIT = 0.60            # sell all when liquidation value >= cost * 1.60
-STOP_LOSS = 0.08              # sell all when liquidation value <= cost * 0.92
-MAX_HOLD_SLOTS = 1200         # ~8 minutes
+TAKE_PROFIT = 0.60
+STOP_LOSS = 0.08
+MAX_HOLD_SLOTS = 1200
 BUY_SLIPPAGE_BPS = 500
 SELL_SLIPPAGE_BPS = 3000
 
 
 class Coin:
-    __slots__ = ("mint", "creator", "create_slot", "create_price", "trades",
-                 "buys", "buyers", "buy_sol", "sell_sol", "dev_sold",
-                 "decided", "entry_slot", "entry_price")
+    __slots__ = (
+        "mint",
+        "creator",
+        "create_slot",
+        "create_price",
+        "trades",
+        "buys",
+        "buyers",
+        "buy_sol",
+        "sell_sol",
+        "dev_sold",
+        "decided",
+        "entry_slot",
+        "entry_price",
+    )
 
-    def __init__(self, mint, creator, slot, price):
+    def __init__(self, mint, creator, create_slot, create_price):
         self.mint = mint
         self.creator = creator
-        self.create_slot = slot
-        self.create_price = price
+        self.create_slot = create_slot
+        self.create_price = create_price
         self.trades = 0
         self.buys = 0
         self.buyers = set()
@@ -63,135 +70,148 @@ class Coin:
 
 
 coins = {}
-# mint -> (entry_slot, entry_price) for positions we hold, kept in first-seen order
 entries = {}
 
 
 def price_of(curve):
-    vt = curve.virtual_token_reserves
-    if vt <= 0:
+    tokens = curve.get("virtual_token_reserves", 0)
+    if tokens <= 0:
         return 0.0
-    return curve.virtual_quote_reserves / vt
+    return curve.get("virtual_quote_reserves", 0) / tokens
 
 
 def on_batch(state, batch):
-    slot = state.slot
-    caps = state.hello["caps"]
-    tx = state.tx_fee_lamports()
-    free = state.free_cash_lamports()
-    slots_open = caps["max_open_positions"] - state.committed_position_count()
     orders = []
+    slot = batch.get("slot", 0)
 
-    # --- fold this batch's events into per-coin tape ---
-    for e in batch["events"]:
-        mint = e["mint"]
-        kind = e["event"]
+    # (1) Fold this batch's events into each coin's tape.
+    for event in batch.get("events", []):
+        kind = event.get("type", "")
+        mint = event.get("mint", "")
         if kind == "CreateEvent":
-            p = int(e["virtual_quote_reserves"]) / int(e["virtual_token_reserves"])
-            coins[mint] = Coin(mint, e.get("creator", ""), e["slot"], p)
-            continue
-        c = coins.get(mint)
-        if c is None:
-            continue
-        if kind == "TradeEvent":
-            c.trades += 1
-            sol = int(e["sol_amount"])
-            user = e.get("user", "")
-            if e.get("is_buy"):
-                c.buys += 1
-                c.buy_sol += sol
-                if user and user != c.creator:
-                    c.buyers.add(user)
+            curve = event.get("curve", {}) or {}
+            tokens = curve.get("virtual_token_reserves", 0)
+            quote = curve.get("virtual_quote_reserves", 0)
+            create_price = quote / tokens if tokens > 0 else 0.0
+            coins[mint] = Coin(
+                mint, event.get("creator", ""), slot, create_price
+            )
+        elif kind == "TradeEvent":
+            coin = coins.get(mint)
+            if coin is None:
+                continue
+            coin.trades += 1
+            sol = int(event.get("sol_amount", 0))
+            user = event.get("user", "")
+            if event.get("is_buy"):
+                coin.buys += 1
+                coin.buy_sol += sol
+                if user and user != coin.creator:
+                    coin.buyers.add(user)
             else:
-                c.sell_sol += sol
-                if user == c.creator:
-                    c.dev_sold = True
+                coin.sell_sol += sol
+                if user and user == coin.creator:
+                    coin.dev_sold = True
         elif kind == "CompleteEvent":
-            c.decided = True
+            coin = coins.get(mint)
+            if coin is not None:
+                coin.decided = True
 
-    # --- exits first: TP / SL / stale / creator sold after entry ---
-    for mint, holding in list(state.positions.items()):
+    # (2) Exits first.
+    for position in list(state.positions):
+        mint = position.get("mint", "")
+        if mint not in entries:
+            continue
         curve = state.curves.get(mint)
-        if curve is None or curve.complete:
+        if curve is None or curve.get("complete"):
             continue
-        ent = entries.get(mint)
-        if ent is None:
-            continue
-        entry_slot, entry_price = ent
+        coin = coins.get(mint)
         price = price_of(curve)
-        if price <= 0 or entry_price <= 0:
-            continue
-        value = holding.token_amount * price
-        cost = holding.cost_lamports
-        if cost <= 0:
-            continue
-        reason = None
-        if value >= cost * (1.0 + TAKE_PROFIT):
-            reason = "tp"
-        elif value <= cost * (1.0 - STOP_LOSS):
-            reason = "sl"
-        elif slot - entry_slot >= MAX_HOLD_SLOTS:
-            reason = "stale"
-        elif coins.get(mint) is not None and coins[mint].dev_sold:
-            reason = "devsold"
-        if reason is not None and len(orders) < caps["max_orders_per_batch"]:
-            orders.append({"side": "sell", "mint": mint,
-                           "token_amount": holding.token_amount,
-                           "max_slippage_bps": SELL_SLIPPAGE_BPS})
-            entries.pop(mint, None)
+        value = position.get("token_amount", 0) * price
+        cost = position.get("cost_lamports", 0)
+        entry_slot, _entry_price = entries[mint]
+        stale = slot - entry_slot >= MAX_HOLD_SLOTS
+        if (
+            value >= cost * (1.0 + TAKE_PROFIT)
+            or value <= cost * (1.0 - STOP_LOSS)
+            or stale
+            or (coin is not None and coin.dev_sold)
+        ):
+            orders.append(
+                {
+                    "type": "sell",
+                    "mint": mint,
+                    "amount": position.get("token_amount", 0),
+                    "slippage_bps": SELL_SLIPPAGE_BPS,
+                }
+            )
+            del entries[mint]
 
-    # --- entries: coins in this batch's events, in order, not yet decided ---
-    entered = 0
-    for e in batch["events"]:
-        if entered >= MAX_ENTRIES_PER_BATCH or slots_open <= 0:
+    # (3) Entries.
+    free_cash = state.free_cash_lamports()
+    slots_open = state.max_open_positions - state.committed_position_count
+    new_entries = 0
+    for event in batch.get("events", []):
+        if new_entries >= MAX_ENTRIES_PER_BATCH or slots_open <= 0:
             break
-        mint = e["mint"]
-        c = coins.get(mint)
-        if c is None or c.decided:
+        mint = event.get("mint", "")
+        coin = coins.get(mint)
+        if coin is None or coin.decided:
             continue
-        age = slot - c.create_slot
+        age = slot - coin.create_slot
         if age < MIN_AGE or age > MAX_AGE:
             continue
         curve = state.curves.get(mint)
-        if curve is None or curve.complete:
-            c.decided = True
+        if curve is None or curve.get("complete"):
             continue
-        if c.trades < MIN_TRADES or c.buys < 3:
+        if coin.trades < MIN_TRADES or coin.buys < 3:
             continue
-        if len(c.buyers) < MIN_BUYERS or len(c.buyers) > MAX_BUYERS:
+        buyer_count = len(coin.buyers)
+        if buyer_count < MIN_BUYERS or buyer_count > MAX_BUYERS:
             continue
-        if c.dev_sold:
-            c.decided = True
+        if coin.dev_sold:
             continue
-        if c.buy_sol > 0 and c.sell_sol * 10_000 > c.buy_sol * MAX_SELL_RATIO_BPS:
+        if coin.buy_sol > 0 and coin.sell_sol * 10000 > coin.buy_sol * MAX_SELL_RATIO_BPS:
             continue
-        if curve.real_quote_reserves < MIN_REAL_SOL:
+        if curve.get("real_quote_reserves", 0) < MIN_REAL_SOL:
             continue
         price = price_of(curve)
-        if price <= 0 or c.create_price <= 0:
+        if coin.create_price <= 0 or price <= 0:
             continue
-        runup_bps = int((price / c.create_price - 1.0) * 10_000)
+        runup_bps = int((price / coin.create_price - 1.0) * 10000)
         if runup_bps < MIN_RUNUP_BPS or runup_bps > MAX_RUNUP_BPS:
             continue
         cap = state.max_buy_lamports(mint)
         if cap < MIN_BUY:
             continue
         amount = min(cap, STAKE)
-        if len(orders) >= caps["max_orders_per_batch"] or free < amount + tx:
+        if len(orders) >= state.max_orders_per_batch:
+            break
+        if free_cash < amount + state.tx_fee:
             continue
-        orders.append({"side": "buy", "mint": mint, "quote_lamports": amount,
-                       "max_slippage_bps": BUY_SLIPPAGE_BPS})
-        free -= amount + tx
+        orders.append(
+            {
+                "type": "buy",
+                "mint": mint,
+                "amount": amount,
+                "slippage_bps": BUY_SLIPPAGE_BPS,
+            }
+        )
+        free_cash -= amount + state.tx_fee
         slots_open -= 1
-        entered += 1
-        c.decided = True
+        new_entries += 1
+        coin.decided = True
+        coin.entry_slot = slot
+        coin.entry_price = price
         entries[mint] = (slot, price)
 
-    # forget coins that completed or aged out, to bound memory
+    # (4) Trim the tape cache when it grows too large.
     if len(coins) > 5000:
-        for m in [m for m, c in coins.items()
-                  if c.decided and slot - c.create_slot > MAX_AGE + MAX_HOLD_SLOTS]:
-            coins.pop(m, None)
+        for mint in list(coins):
+            coin = coins[mint]
+            if coin.decided and slot - coin.create_slot > MAX_AGE + MAX_HOLD_SLOTS:
+                del coins[mint]
+
     return orders
 
 
